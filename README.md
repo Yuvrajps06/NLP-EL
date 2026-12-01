@@ -8,6 +8,7 @@ End-to-end unsupervised semantic drift detection on time-stamped reviews without
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python run_all.py --clean
+.venv/bin/streamlit run app.py   # launch interactive frontend & live text drift inspector
 ```
 
 - **Config** (`config.py`): `SEED=42`, `SAMPLES_PER_YEAR=5000`, `MIN_CHAR_LENGTH=20`, `BASELINE_YEARS_COUNT=3`, `BASELINE_VAL_FRAC=0.20`, `PCA_COMPONENTS=15`, `JSD_BINS=25`, `SWD_PROJECTIONS=200`, `BOOTSTRAP_RESAMPLES=30`, `ALPHA=0.05` (Holm-Bonferroni corrected).

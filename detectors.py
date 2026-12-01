@@ -180,24 +180,47 @@ def _score_swd(p_ref: np.ndarray, p_target: np.ndarray) -> float:
 
 
 @dataclass
+class BaselineDetectorState:
+    """Baseline-only fitted detectors and reference distributions (no test leakage)."""
+
+    baseline_years: List[int]
+    test_years: List[int]
+    ae_model: EmbeddingAutoencoder
+    err_cal: np.ndarray
+    err_null_ref: np.ndarray
+    err_null_test: np.ndarray
+    p95_thresh: float
+    pca: PCA
+    pca_std: np.ndarray
+    z_base: np.ndarray
+    z_cal_norm_p95: float
+    z_null_ref: np.ndarray
+    z_null_test: np.ndarray
+    proj_matrix: np.ndarray
+    p_base: np.ndarray
+    p_null_ref: np.ndarray
+    p_null_test: np.ndarray
+    jsd_bins_base: List[np.ndarray]
+    base_centroid: np.ndarray
+
+
+@dataclass
 class DetectorArtifacts:
     baseline_years: List[int]
     test_years: List[int]
     scores_df: pd.DataFrame
 
 
-def evaluate_detectors(
+def fit_baseline_state(
     embeddings_by_year: Dict[int, np.ndarray],
     baseline_years_count: int = config.BASELINE_YEARS_COUNT,
     baseline_val_frac: float = config.BASELINE_VAL_FRAC,
     pca_components: int = config.PCA_COMPONENTS,
     jsd_bins: int = config.JSD_BINS,
     swd_projections: int = config.SWD_PROJECTIONS,
-    alpha: float = config.ALPHA,
-    n_bootstrap: int = config.BOOTSTRAP_RESAMPLES,
     seed: int = config.SEED,
-) -> DetectorArtifacts:
-    """Fit baseline-only detectors and score null control + all post-baseline years."""
+) -> BaselineDetectorState:
+    """Fit autoencoder, PCA, and baseline references strictly on baseline years."""
     years = sorted(embeddings_by_year.keys())
     if len(years) <= baseline_years_count:
         raise ValueError(
@@ -215,18 +238,14 @@ def evaluate_detectors(
     x_base_cal = x_base_shuf[:n_cal]
     x_base_train = x_base_shuf[n_cal:]
 
-    # AE null control uses held-out calibration split halves (zero AE training leakage).
     cal_half = len(x_base_cal) // 2
     x_ae_null_ref = x_base_cal[:cal_half]
     x_ae_null_test = x_base_cal[cal_half : 2 * cal_half]
 
-    # Distribution-detector null control splits full shuffled baseline into two halves
-    # so 1/n_ref + 1/n_tgt matches full-baseline (15k) vs year (5k) finite-sample variance.
     base_half = len(x_base_shuf) // 2
     x_dist_null_ref = x_base_shuf[:base_half]
     x_dist_null_test = x_base_shuf[base_half : 2 * base_half]
 
-    # Fit Autoencoder strictly on x_base_train
     ae_model = _train_autoencoder(
         x_train=x_base_train,
         x_cal=x_base_cal,
@@ -240,15 +259,18 @@ def evaluate_detectors(
     err_cal = _ae_errors(ae_model, x_base_cal)
     err_null_ref = _ae_errors(ae_model, x_ae_null_ref)
     err_null_test = _ae_errors(ae_model, x_ae_null_test)
+    p95_thresh = float(np.percentile(err_cal, 95))
 
-    # Fit PCA strictly on x_base_train
     pca = PCA(n_components=pca_components, random_state=seed)
     pca.fit(x_base_train)
     z_base = pca.transform(x_base_shuf)
+    z_cal = pca.transform(x_base_cal)
+    pca_std = np.maximum(np.std(pca.transform(x_base_train), axis=0), 1e-8)
+    z_cal_norms = np.sqrt(np.mean((z_cal / pca_std) ** 2, axis=1))
+    z_cal_norm_p95 = float(np.percentile(z_cal_norms, 95))
     z_null_ref = pca.transform(x_dist_null_ref)
     z_null_test = pca.transform(x_dist_null_test)
 
-    # Fixed random projections for SWD
     proj_rng = np.random.default_rng(seed)
     proj_matrix = proj_rng.standard_normal((x_base.shape[1], swd_projections)).astype(
         np.float32
@@ -257,6 +279,120 @@ def evaluate_detectors(
     p_base = x_base_shuf @ proj_matrix
     p_null_ref = x_dist_null_ref @ proj_matrix
     p_null_test = x_dist_null_test @ proj_matrix
+
+    jsd_bins_base = _compute_jsd_bins(z_base, jsd_bins)
+    centroid = np.mean(x_base_shuf, axis=0)
+    centroid = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+
+    return BaselineDetectorState(
+        baseline_years=baseline_years,
+        test_years=test_years,
+        ae_model=ae_model,
+        err_cal=err_cal,
+        err_null_ref=err_null_ref,
+        err_null_test=err_null_test,
+        p95_thresh=p95_thresh,
+        pca=pca,
+        pca_std=pca_std,
+        z_base=z_base,
+        z_cal_norm_p95=z_cal_norm_p95,
+        z_null_ref=z_null_ref,
+        z_null_test=z_null_test,
+        proj_matrix=proj_matrix,
+        p_base=p_base,
+        p_null_ref=p_null_ref,
+        p_null_test=p_null_test,
+        jsd_bins_base=jsd_bins_base,
+        base_centroid=centroid.astype(np.float32),
+    )
+
+
+def score_embeddings_against_baseline(
+    state: BaselineDetectorState,
+    x_target: np.ndarray,
+    alpha: float = config.ALPHA,
+) -> dict:
+    """Score arbitrary user-input embeddings (1 sample or batch) against baseline state."""
+    err_tgt = _ae_errors(state.ae_model, x_target)
+    ae_percentiles = np.array(
+        [float(np.mean(state.err_cal <= e) * 100.0) for e in err_tgt],
+        dtype=np.float64,
+    )
+    z_tgt = state.pca.transform(x_target)
+    pca_z_norms = np.sqrt(np.mean((z_tgt / state.pca_std) ** 2, axis=1))
+    cos_dists = 1.0 - (x_target @ state.base_centroid)
+
+    result = {
+        "n_samples": int(len(x_target)),
+        "ae_errors": err_tgt,
+        "ae_percentiles": ae_percentiles,
+        "ae_above_p95": err_tgt > state.p95_thresh,
+        "ae_mse": float(np.mean(err_tgt)),
+        "ae_frac_p95": float(np.mean(err_tgt > state.p95_thresh)),
+        "p95_thresh": state.p95_thresh,
+        "pca_z_norms": pca_z_norms,
+        "pca_z_norm_mean": float(np.mean(pca_z_norms)),
+        "pca_z_norm_p95": state.z_cal_norm_p95,
+        "centroid_cosine_dists": cos_dists,
+        "centroid_cosine_dist_mean": float(np.mean(cos_dists)),
+        "z_target": z_tgt,
+    }
+
+    if len(x_target) >= 5:
+        p_tgt = x_target @ state.proj_matrix
+        ks_stat, ks_sig = _score_ks(state.z_base, z_tgt, alpha)
+        ad_stat, ad_sig = _score_ad(state.z_base, z_tgt, alpha)
+        result.update(
+            {
+                "distribution_valid": len(x_target) >= 20,
+                "jsd": _score_jsd(state.z_base, z_tgt, state.jsd_bins_base),
+                "ks_stat": ks_stat,
+                "ks_sig_frac": ks_sig,
+                "ad_stat": ad_stat,
+                "ad_sig_frac": ad_sig,
+                "swd": _score_swd(state.p_base, p_tgt),
+            }
+        )
+    else:
+        result["distribution_valid"] = False
+    return result
+
+
+def evaluate_detectors(
+    embeddings_by_year: Dict[int, np.ndarray],
+    baseline_years_count: int = config.BASELINE_YEARS_COUNT,
+    baseline_val_frac: float = config.BASELINE_VAL_FRAC,
+    pca_components: int = config.PCA_COMPONENTS,
+    jsd_bins: int = config.JSD_BINS,
+    swd_projections: int = config.SWD_PROJECTIONS,
+    alpha: float = config.ALPHA,
+    n_bootstrap: int = config.BOOTSTRAP_RESAMPLES,
+    seed: int = config.SEED,
+) -> DetectorArtifacts:
+    """Fit baseline-only detectors and score null control + all post-baseline years."""
+    state = fit_baseline_state(
+        embeddings_by_year=embeddings_by_year,
+        baseline_years_count=baseline_years_count,
+        baseline_val_frac=baseline_val_frac,
+        pca_components=pca_components,
+        jsd_bins=jsd_bins,
+        swd_projections=swd_projections,
+        seed=seed,
+    )
+    baseline_years = state.baseline_years
+    test_years = state.test_years
+    ae_model = state.ae_model
+    err_cal = state.err_cal
+    err_null_ref = state.err_null_ref
+    err_null_test = state.err_null_test
+    pca = state.pca
+    z_base = state.z_base
+    z_null_ref = state.z_null_ref
+    z_null_test = state.z_null_test
+    proj_matrix = state.proj_matrix
+    p_base = state.p_base
+    p_null_ref = state.p_null_ref
+    p_null_test = state.p_null_test
 
     # Evaluation targets: NULL_CONTROL + each post-baseline year
     eval_items = [
